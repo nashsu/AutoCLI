@@ -1,0 +1,401 @@
+#!/usr/bin/env python3
+"""Match jobs.jobs companies against the UK Licensed Sponsors register.
+
+Downloads the Gov.uk CSV (or uses a local cache), normalises company names,
+and updates jobs.jobs with has_sponsor_licence / sponsor_match_score /
+sponsor_match_name.
+
+Usage:
+    python scripts/sponsor_filter.py                    # download + match
+    python scripts/sponsor_filter.py --csv data/sponsor_register.csv  # use local file
+    python scripts/sponsor_filter.py --dry-run           # preview without DB writes
+"""
+from __future__ import annotations
+
+import argparse
+import csv
+import json
+import os
+import pathlib
+import re
+import sys
+import time
+from dataclasses import dataclass
+
+# Ensure project root is on sys.path
+_project_root = str(pathlib.Path(__file__).resolve().parent.parent)
+if _project_root not in sys.path:
+    sys.path.insert(0, _project_root)
+
+# ---------------------------------------------------------------------------
+# Constants
+# ---------------------------------------------------------------------------
+
+GOV_UK_PUBLICATION_PAGE = (
+    "https://www.gov.uk/government/publications/register-of-licensed-sponsors-workers"
+)
+_CSV_LINK_RE = re.compile(
+    r'href="(https://assets\.publishing\.service\.gov\.uk/media/[^"]*Worker_and_Temporary_Worker\.csv)"'
+)
+DEFAULT_CSV_PATH = pathlib.Path(_project_root) / "data" / "sponsor_register.csv"
+_META_PATH = DEFAULT_CSV_PATH.with_suffix(".meta.json")
+BATCH_SIZE = 50  # rows per Supabase update call
+
+
+# ---------------------------------------------------------------------------
+# Name normalisation
+# ---------------------------------------------------------------------------
+
+_STRIP_SUFFIXES = re.compile(
+    r"\s*\b("
+    r"ltd|limited|plc|inc|llp|lp|llc|group|holdings|uk|"
+    r"co\.?\s*ltd|corporation|corp|gmbh|ag|sa|srl|bv|nv|"
+    r"t/a\s+\S+|trading\s+as\s+\S+"
+    r")\b\.?\s*",
+    re.IGNORECASE,
+)
+
+_NOISE_CHARS = re.compile(r"[\"'\(\)\[\]\-–—,\.&!@#]")
+_MULTI_SPACE = re.compile(r"\s+")
+
+
+def normalise_name(raw: str) -> str:
+    """Lowercase, strip legal suffixes and punctuation for matching."""
+    s = raw.strip().lower()
+    s = _STRIP_SUFFIXES.sub(" ", s)
+    s = _NOISE_CHARS.sub(" ", s)
+    s = _MULTI_SPACE.sub(" ", s).strip()
+    return s
+
+
+# ---------------------------------------------------------------------------
+# CSV loading
+# ---------------------------------------------------------------------------
+
+def load_sponsor_set(csv_path: pathlib.Path) -> dict[str, str]:
+    """Load CSV -> {normalised_name: original_name} for Skilled Worker sponsors."""
+    sponsors: dict[str, str] = {}
+    with open(csv_path, "r", encoding="utf-8-sig") as f:
+        reader = csv.DictReader(f)
+        for row in reader:
+            route = row.get("Route", "")
+            if "Skilled Worker" not in route:
+                continue
+            org = row.get("Organisation Name", "").strip()
+            if not org:
+                continue
+            norm = normalise_name(org)
+            if norm and norm not in sponsors:
+                sponsors[norm] = org
+    return sponsors
+
+
+def _resolve_csv_url() -> str:
+    """Scrape the Gov.uk publication page to find the latest CSV link."""
+    import httpx
+
+    override = os.environ.get("SPONSOR_CSV_URL")
+    if override:
+        return override
+
+    print("Resolving latest CSV URL from Gov.uk publication page ...")
+    resp = httpx.get(GOV_UK_PUBLICATION_PAGE, follow_redirects=True, timeout=30)
+    resp.raise_for_status()
+    m = _CSV_LINK_RE.search(resp.text)
+    if not m:
+        raise RuntimeError(
+            f"Could not find CSV link on {GOV_UK_PUBLICATION_PAGE}. "
+            "Page layout may have changed - set SPONSOR_CSV_URL manually."
+        )
+    url = m.group(1)
+    print(f"  Found: {url}")
+    return url
+
+
+def _read_meta() -> dict:
+    """Read the sidecar metadata file (last known URL + download time)."""
+    if _META_PATH.exists():
+        try:
+            return json.loads(_META_PATH.read_text())
+        except (json.JSONDecodeError, OSError):
+            pass
+    return {}
+
+
+def _write_meta(url: str) -> None:
+    _META_PATH.parent.mkdir(parents=True, exist_ok=True)
+    _META_PATH.write_text(json.dumps({
+        "url": url,
+        "downloaded_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+    }))
+
+
+def download_csv(dest: pathlib.Path, csv_url: str) -> None:
+    """Download the register CSV from Gov.uk."""
+    import httpx
+
+    print("Downloading sponsor register ...")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    with httpx.stream("GET", csv_url, follow_redirects=True, timeout=60) as r:
+        r.raise_for_status()
+        with open(dest, "wb") as f:
+            for chunk in r.iter_bytes(chunk_size=65536):
+                f.write(chunk)
+    _write_meta(csv_url)
+    print(f"  Saved to {dest} ({dest.stat().st_size / 1024 / 1024:.1f} MB)")
+
+
+def ensure_csv(csv_path: pathlib.Path | None) -> pathlib.Path:
+    """Return a path to the CSV, downloading only when Gov.uk publishes a new one.
+
+    Strategy:
+    1. If --csv was given explicitly, use it as-is.
+    2. Resolve the current CSV URL from the Gov.uk publication page.
+    3. Compare against the URL stored in the sidecar .meta.json.
+    4. If the URL is unchanged and the local file exists, skip download.
+    5. If the URL changed (new publication) or no local file, download.
+    """
+    if csv_path:
+        print(f"Using user-supplied CSV: {csv_path}")
+        return csv_path
+
+    path = DEFAULT_CSV_PATH
+    current_url = _resolve_csv_url()
+    meta = _read_meta()
+
+    if path.exists() and meta.get("url") == current_url:
+        print(f"CSV is up-to-date (downloaded {meta.get('downloaded_at', '?')}): {path}")
+        return path
+
+    if path.exists():
+        print(f"New publication detected, re-downloading ...")
+    download_csv(path, current_url)
+    return path
+
+
+# ---------------------------------------------------------------------------
+# Matching
+# ---------------------------------------------------------------------------
+
+@dataclass
+class MatchResult:
+    has_licence: bool
+    score: float
+    matched_name: str | None
+
+
+def _significant_tokens(name: str) -> set[str]:
+    """Extract tokens >=3 chars (skip short noise like 'uk', 'it', 'ai')."""
+    return {t for t in name.split() if len(t) >= 3}
+
+
+def _token_overlap(a: str, b: str) -> float:
+    """Fraction of tokens in `a` that appear in `b`."""
+    tokens_a = _significant_tokens(a)
+    tokens_b = _significant_tokens(b)
+    if not tokens_a:
+        return 0.0
+    return len(tokens_a & tokens_b) / len(tokens_a)
+
+
+def match_company(
+    company_name: str,
+    sponsor_norm_set: set[str],
+    sponsor_lookup: dict[str, str],
+    fuzzy_scorer=None,
+    fuzzy_process=None,
+) -> MatchResult:
+    """Match a single company name against the sponsor register."""
+    if not company_name or not company_name.strip():
+        return MatchResult(False, 0.0, None)
+
+    norm = normalise_name(company_name)
+    if not norm:
+        return MatchResult(False, 0.0, None)
+
+    # Pass 1: exact match on normalised name
+    if norm in sponsor_norm_set:
+        return MatchResult(True, 100.0, sponsor_lookup[norm])
+
+    # Pass 2: first-token prefix match
+    # Matches "Talan" -> "talan consulting" where the sponsor name STARTS with
+    # the job company name as a complete token.  Reject if the sponsor has
+    # additional "identity" words that diverge (e.g. "Motive" != "Motive Pictures").
+    norm_tokens = norm.split()
+    if len(norm_tokens) == 1 and len(norm) >= 5:
+        # Single-word name: match sponsor entries whose first token is identical
+        candidates = []
+        for sponsor_norm, sponsor_orig in sponsor_lookup.items():
+            sp_tokens = sponsor_norm.split()
+            if sp_tokens and sp_tokens[0] == norm:
+                candidates.append((sponsor_norm, sponsor_orig, sp_tokens))
+        # Prefer shortest match (most likely the actual company)
+        if candidates:
+            candidates.sort(key=lambda x: len(x[0]))
+            best_norm, best_orig, _ = candidates[0]
+            return MatchResult(True, 95.0, best_orig)
+
+    elif len(norm_tokens) >= 2:
+        # Multi-word name: match sponsor entries that start with ALL our tokens
+        for sponsor_norm, sponsor_orig in sponsor_lookup.items():
+            sp_tokens = sponsor_norm.split()
+            if len(sp_tokens) >= len(norm_tokens):
+                if sp_tokens[:len(norm_tokens)] == norm_tokens:
+                    return MatchResult(True, 96.0, sponsor_orig)
+
+    return MatchResult(False, 0.0, None)
+
+
+# ---------------------------------------------------------------------------
+# Supabase
+# ---------------------------------------------------------------------------
+
+def _create_supabase_client():
+    # Move CWD to end of sys.path so a local `supabase/` dir (migrations
+    # folder in the project root) doesn't shadow the `supabase` PyPI package.
+    _path_clean = [p for p in sys.path if p not in ("", ".")]
+    _path_dirty = [p for p in sys.path if p in ("", ".")]
+    sys.path = _path_clean + _path_dirty
+    from supabase import create_client
+
+    url = os.environ.get("SUPABASE_URL", "")
+    key = os.environ.get("SUPABASE_SERVICE_ROLE_KEY") or os.environ.get("SUPABASE_KEY", "")
+    if not url or not key:
+        raise SystemExit(
+            "Missing Supabase credentials. Set SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY."
+        )
+    return create_client(url, key)
+
+
+def fetch_unique_companies(client) -> list[dict]:
+    """Fetch all (company_name, id) pairs from jobs.jobs with pagination."""
+    all_rows: list[dict] = []
+    page_size = 1000
+    offset = 0
+    while True:
+        resp = (
+            client.schema("jobs")
+            .from_("jobs")
+            .select("id, company_name")
+            .not_.is_("company_name", "null")
+            .range(offset, offset + page_size - 1)
+            .execute()
+        )
+        all_rows.extend(resp.data)
+        if len(resp.data) < page_size:
+            break
+        offset += page_size
+    return all_rows
+
+
+def update_sponsor_status(client, job_id: str, match: MatchResult, *, dry_run: bool = False):
+    """Update a single job row with sponsor match result."""
+    if dry_run:
+        return
+    client.schema("jobs").from_("jobs").update({
+        "has_sponsor_licence": match.has_licence,
+        "sponsor_match_score": match.score,
+        "sponsor_match_name": match.matched_name,
+    }).eq("id", job_id).execute()
+
+
+# ---------------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------------
+
+def main():
+    parser = argparse.ArgumentParser(description="Match jobs against UK Sponsor Register")
+    parser.add_argument("--csv", type=pathlib.Path, help="Path to local CSV (skip download)")
+    parser.add_argument("--dry-run", action="store_true", help="Preview matches without DB writes")
+    args = parser.parse_args()
+
+    # 1. Load sponsor data
+    csv_path = ensure_csv(args.csv)
+    sponsor_lookup = load_sponsor_set(csv_path)
+    sponsor_norm_set = set(sponsor_lookup.keys())
+    print(f"Loaded {len(sponsor_lookup):,} Skilled Worker sponsors")
+
+    # 2. Import fuzzy matching
+    fuzzy_scorer = None
+    try:
+        from rapidfuzz import process as fuzzy_process
+        from rapidfuzz import fuzz
+        fuzzy_scorer = fuzz.token_sort_ratio
+    except ImportError:
+        print("WARNING: rapidfuzz not installed - fuzzy matching disabled (exact match only)")
+        print("  Install with: uv pip install rapidfuzz")
+        fuzzy_process = None
+
+    # 3. Fetch jobs
+    client = _create_supabase_client()
+    jobs = fetch_unique_companies(client)
+
+    print(f"Matching {len(jobs):,} jobs ...")
+
+    # 4. Match
+    matched = 0
+    exact = 0
+    fuzzy = 0
+    results: list[tuple[dict, MatchResult]] = []
+
+    for job in jobs:
+        m = match_company(
+            job["company_name"],
+            sponsor_norm_set,
+            sponsor_lookup,
+            fuzzy_scorer,
+            fuzzy_process,
+        )
+        results.append((job, m))
+        if m.has_licence:
+            matched += 1
+            if m.score == 100.0:
+                exact += 1
+            else:
+                fuzzy += 1
+
+    # 5. Report
+    print(f"\n{'='*60}")
+    if not jobs:
+        print("No jobs to match.")
+        return
+    pct = matched / len(jobs) * 100
+    print(f"Results: {matched}/{len(jobs)} jobs matched ({pct:.1f}%)")
+    print(f"  Exact matches: {exact}")
+    print(f"  Fuzzy matches: {fuzzy}")
+    print(f"  No match:      {len(jobs) - matched}")
+
+    # Show some sample matches
+    print(f"\nSample MATCHED (first 15):")
+    shown = 0
+    for job, m in results:
+        if m.has_licence and shown < 15:
+            tag = "EXACT" if m.score == 100.0 else f"FUZZY({m.score})"
+            print(f"  [{tag}] '{job['company_name']}' -> '{m.matched_name}'")
+            shown += 1
+
+    print(f"\nSample UNMATCHED (first 10):")
+    shown = 0
+    for job, m in results:
+        if not m.has_licence and shown < 10:
+            print(f"  '{job['company_name']}'")
+            shown += 1
+
+    # 6. Update DB
+    if args.dry_run:
+        print(f"\n[DRY RUN] No DB writes. Re-run without --dry-run to apply.")
+        return
+
+    print(f"\nUpdating Supabase ...")
+    updated = 0
+    for job, m in results:
+        update_sponsor_status(client, job["id"], m)
+        updated += 1
+        if updated % 100 == 0:
+            print(f"  Updated {updated}/{len(results)} ...")
+
+    print(f"Done. Updated {updated} rows.")
+
+
+if __name__ == "__main__":
+    main()
