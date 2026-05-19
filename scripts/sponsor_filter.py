@@ -34,9 +34,6 @@ if _project_root not in sys.path:
 GOV_UK_PUBLICATION_PAGE = (
     "https://www.gov.uk/government/publications/register-of-licensed-sponsors-workers"
 )
-_CSV_LINK_RE = re.compile(
-    r'href="(https://assets\.publishing\.service\.gov\.uk/media/[^"]*Worker_and_Temporary_Worker\.csv)"'
-)
 DEFAULT_CSV_PATH = pathlib.Path(_project_root) / "data" / "sponsor_register.csv"
 _META_PATH = DEFAULT_CSV_PATH.with_suffix(".meta.json")
 BATCH_SIZE = 50
@@ -91,23 +88,49 @@ def load_sponsor_set(csv_path: pathlib.Path) -> dict[str, str]:
 
 
 def _resolve_csv_url() -> str:
-    """Scrape the Gov.uk publication page to find the latest CSV link."""
+    """Find the latest CSV link from the Gov.uk publication page.
+
+    Uses an HTML parser to find <a> tags whose href ends with .csv and
+    whose text or URL contains 'Worker'. Falls back to SPONSOR_CSV_URL
+    env var if set, or if the page layout changes beyond recognition.
+    """
     import httpx
+    from html.parser import HTMLParser
 
     override = os.environ.get("SPONSOR_CSV_URL")
     if override:
         return override
 
+    class _LinkExtractor(HTMLParser):
+        def __init__(self):
+            super().__init__()
+            self.csv_links: list[str] = []
+
+        def handle_starttag(self, tag, attrs):
+            if tag != "a":
+                return
+            href = dict(attrs).get("href", "")
+            if href.endswith(".csv") and "worker" in href.lower():
+                if href.startswith("/"):
+                    href = "https://www.gov.uk" + href
+                self.csv_links.append(href)
+
     print("Resolving latest CSV URL from Gov.uk publication page ...")
     resp = httpx.get(GOV_UK_PUBLICATION_PAGE, follow_redirects=True, timeout=30)
     resp.raise_for_status()
-    m = _CSV_LINK_RE.search(resp.text)
-    if not m:
+
+    parser = _LinkExtractor()
+    parser.feed(resp.text)
+
+    # Prefer absolute assets.publishing URLs over relative /csv-preview links
+    absolute = [u for u in parser.csv_links if "assets.publishing.service.gov.uk" in u]
+    url = absolute[0] if absolute else (parser.csv_links[0] if parser.csv_links else None)
+
+    if not url:
         raise RuntimeError(
             f"Could not find CSV link on {GOV_UK_PUBLICATION_PAGE}. "
             "Page layout may have changed - set SPONSOR_CSV_URL manually."
         )
-    url = m.group(1)
     print(f"  Found: {url}")
     return url
 
