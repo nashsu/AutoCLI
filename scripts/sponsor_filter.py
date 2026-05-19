@@ -173,19 +173,16 @@ def download_csv(dest: pathlib.Path, csv_url: str) -> None:
     print(f"  Saved to {dest} ({dest.stat().st_size / 1024 / 1024:.1f} MB)")
 
 
-def ensure_csv(csv_path: pathlib.Path | None) -> pathlib.Path:
-    """Return a path to the CSV, downloading only when Gov.uk publishes a new one.
+def ensure_csv(csv_path: pathlib.Path | None) -> tuple[pathlib.Path, bool]:
+    """Return (path, csv_changed).
 
-    Strategy:
-    1. If --csv was given explicitly, use it as-is.
-    2. Resolve the current CSV URL from the Gov.uk publication page.
-    3. Compare against the URL stored in the sidecar .meta.json.
-    4. If the URL is unchanged and the local file exists, skip download.
-    5. If the URL changed (new publication) or no local file, download.
+    csv_changed is True when the Gov.uk register was re-downloaded (new
+    publication) or a user-supplied CSV is given (unknown provenance).
+    Callers use this to decide incremental vs full-table scan.
     """
     if csv_path:
         print(f"Using user-supplied CSV: {csv_path}")
-        return csv_path
+        return csv_path, True
 
     path = DEFAULT_CSV_PATH
     current_url = _resolve_csv_url()
@@ -193,12 +190,12 @@ def ensure_csv(csv_path: pathlib.Path | None) -> pathlib.Path:
 
     if path.exists() and meta.get("url") == current_url:
         print(f"CSV is up-to-date (downloaded {meta.get('downloaded_at', '?')}): {path}")
-        return path
+        return path, False
 
     if path.exists():
         print(f"New publication detected, re-downloading ...")
     download_csv(path, current_url)
-    return path
+    return path, True
 
 
 # ---------------------------------------------------------------------------
@@ -315,20 +312,27 @@ def _create_supabase_client():
     return create_client(url, key)
 
 
-def fetch_unique_companies(client) -> list[dict]:
-    """Fetch all (company_name, id) pairs from jobs.jobs with pagination."""
+def fetch_jobs(client, *, full_scan: bool = False) -> list[dict]:
+    """Fetch (company_name, id) pairs from jobs.jobs with pagination.
+
+    full_scan=False (default): only rows where sponsor_match_score IS NULL
+        (never been checked). Used on daily runs with unchanged CSV.
+    full_scan=True: all rows. Used when CSV changed (new Gov.uk publication)
+        or --full flag, so revoked/new licences are reflected.
+    """
     all_rows: list[dict] = []
     page_size = 1000
     offset = 0
     while True:
-        resp = (
+        q = (
             client.schema("jobs")
             .from_("jobs")
             .select("id, company_name")
             .not_.is_("company_name", "null")
-            .range(offset, offset + page_size - 1)
-            .execute()
         )
+        if not full_scan:
+            q = q.is_("sponsor_match_score", "null")
+        resp = q.range(offset, offset + page_size - 1).execute()
         all_rows.extend(resp.data)
         if len(resp.data) < page_size:
             break
@@ -355,18 +359,22 @@ def main():
     parser = argparse.ArgumentParser(description="Match jobs against UK Sponsor Register")
     parser.add_argument("--csv", type=pathlib.Path, help="Path to local CSV (skip download)")
     parser.add_argument("--dry-run", action="store_true", help="Preview matches without DB writes")
+    parser.add_argument("--full", action="store_true", help="Re-scan all jobs (not just new ones)")
     args = parser.parse_args()
 
     # 1. Load sponsor data
-    csv_path = ensure_csv(args.csv)
+    csv_path, csv_changed = ensure_csv(args.csv)
     sponsor_lookup = load_sponsor_set(csv_path)
     sponsor_norm_set = set(sponsor_lookup.keys())
     print(f"Loaded {len(sponsor_lookup):,} Skilled Worker sponsors")
 
-    # 2. Fetch jobs
+    # 2. Fetch jobs — full scan when CSV changed or --full flag
+    full_scan = args.full or csv_changed
     client = _create_supabase_client()
-    jobs = fetch_unique_companies(client)
+    jobs = fetch_jobs(client, full_scan=full_scan)
 
+    mode = "FULL (CSV changed)" if csv_changed else ("FULL (--full)" if args.full else "INCREMENTAL (new jobs only)")
+    print(f"Mode: {mode}")
     print(f"Matching {len(jobs):,} jobs ...")
 
     # 3. Match
