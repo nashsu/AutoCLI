@@ -9,6 +9,7 @@ on:
       - scripts/sync_autocli_jobs.py
       - scripts/job_priority_scorer.py
       - scripts/job_priority_config.py
+      - scripts/sponsor_filter.py
       - rust-toolchain.toml
       - .github/workflows/deploy-microservice.yml
   workflow_dispatch:

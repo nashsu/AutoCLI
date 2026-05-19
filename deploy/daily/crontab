@@ -7,4 +7,5 @@
 # To change the schedule or retention, edit THIS file (or render it from
 # a template in entrypoint.sh before launching supercronic).
 0 3 * * * /app/run-daily.sh
+30 3 * * * uv --project /app/api run --no-project -- python /app/scripts/sponsor_filter.py >> /data/logs/sponsor-filter.log 2>&1
 0 4 * * * find /data/output -name "*.json" -type f -mtime +30 -delete
