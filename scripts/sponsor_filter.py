@@ -39,7 +39,7 @@ _CSV_LINK_RE = re.compile(
 )
 DEFAULT_CSV_PATH = pathlib.Path(_project_root) / "data" / "sponsor_register.csv"
 _META_PATH = DEFAULT_CSV_PATH.with_suffix(".meta.json")
-BATCH_SIZE = 50  # rows per Supabase update call
+BATCH_SIZE = 50
 
 
 # ---------------------------------------------------------------------------
@@ -202,8 +202,6 @@ def match_company(
     company_name: str,
     sponsor_norm_set: set[str],
     sponsor_lookup: dict[str, str],
-    fuzzy_scorer=None,
-    fuzzy_process=None,
 ) -> MatchResult:
     """Match a single company name against the sponsor register."""
     if not company_name or not company_name.strip():
@@ -250,13 +248,39 @@ def match_company(
 # Supabase
 # ---------------------------------------------------------------------------
 
+def _load_dotenv(path: str | os.PathLike[str]) -> None:
+    """Minimal .env loader — same as sync_autocli_jobs."""
+    p = pathlib.Path(path)
+    if not p.is_file():
+        return
+    for raw_line in p.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key = key.strip()
+        value = value.strip().strip("'").strip('"')
+        if not key or key in os.environ:
+            continue
+        os.environ[key] = value
+
+
+def _auto_load_env() -> None:
+    """Load .env from CWD then project root (no override of existing vars)."""
+    _load_dotenv(pathlib.Path.cwd() / ".env")
+    _load_dotenv(pathlib.Path(__file__).resolve().parent.parent / ".env")
+
+
 def _create_supabase_client():
-    # Move CWD to end of sys.path so a local `supabase/` dir (migrations
-    # folder in the project root) doesn't shadow the `supabase` PyPI package.
-    _path_clean = [p for p in sys.path if p not in ("", ".")]
-    _path_dirty = [p for p in sys.path if p in ("", ".")]
-    sys.path = _path_clean + _path_dirty
-    from supabase import create_client
+    _auto_load_env()
+    # Strip _project_root and CWD from sys.path so the local `supabase/`
+    # migrations dir doesn't shadow the PyPI package, then restore after import.
+    saved = sys.path[:]
+    sys.path = [p for p in sys.path if p not in ("", ".", _project_root, os.getcwd())]
+    try:
+        from supabase import create_client
+    finally:
+        sys.path = saved
 
     url = os.environ.get("SUPABASE_URL", "")
     key = os.environ.get("SUPABASE_SERVICE_ROLE_KEY") or os.environ.get("SUPABASE_KEY", "")
@@ -288,15 +312,15 @@ def fetch_unique_companies(client) -> list[dict]:
     return all_rows
 
 
-def update_sponsor_status(client, job_id: str, match: MatchResult, *, dry_run: bool = False):
-    """Update a single job row with sponsor match result."""
-    if dry_run:
-        return
-    client.schema("jobs").from_("jobs").update({
-        "has_sponsor_licence": match.has_licence,
-        "sponsor_match_score": match.score,
-        "sponsor_match_name": match.matched_name,
-    }).eq("id", job_id).execute()
+def _batch_update(client, batch: list[tuple[str, MatchResult]]) -> None:
+    """Update a batch of job rows. Supabase doesn't support multi-row UPDATE
+    in one call, so we loop but keep batches small to show progress."""
+    for job_id, match in batch:
+        client.schema("jobs").from_("jobs").update({
+            "has_sponsor_licence": match.has_licence,
+            "sponsor_match_score": match.score,
+            "sponsor_match_name": match.matched_name,
+        }).eq("id", job_id).execute()
 
 
 # ---------------------------------------------------------------------------
@@ -315,27 +339,16 @@ def main():
     sponsor_norm_set = set(sponsor_lookup.keys())
     print(f"Loaded {len(sponsor_lookup):,} Skilled Worker sponsors")
 
-    # 2. Import fuzzy matching
-    fuzzy_scorer = None
-    try:
-        from rapidfuzz import process as fuzzy_process
-        from rapidfuzz import fuzz
-        fuzzy_scorer = fuzz.token_sort_ratio
-    except ImportError:
-        print("WARNING: rapidfuzz not installed - fuzzy matching disabled (exact match only)")
-        print("  Install with: uv pip install rapidfuzz")
-        fuzzy_process = None
-
-    # 3. Fetch jobs
+    # 2. Fetch jobs
     client = _create_supabase_client()
     jobs = fetch_unique_companies(client)
 
     print(f"Matching {len(jobs):,} jobs ...")
 
-    # 4. Match
+    # 3. Match
     matched = 0
     exact = 0
-    fuzzy = 0
+    prefix = 0
     results: list[tuple[dict, MatchResult]] = []
 
     for job in jobs:
@@ -343,8 +356,6 @@ def main():
             job["company_name"],
             sponsor_norm_set,
             sponsor_lookup,
-            fuzzy_scorer,
-            fuzzy_process,
         )
         results.append((job, m))
         if m.has_licence:
@@ -352,25 +363,25 @@ def main():
             if m.score == 100.0:
                 exact += 1
             else:
-                fuzzy += 1
+                prefix += 1
 
-    # 5. Report
+    # 4. Report
     print(f"\n{'='*60}")
     if not jobs:
         print("No jobs to match.")
         return
     pct = matched / len(jobs) * 100
     print(f"Results: {matched}/{len(jobs)} jobs matched ({pct:.1f}%)")
-    print(f"  Exact matches: {exact}")
-    print(f"  Fuzzy matches: {fuzzy}")
-    print(f"  No match:      {len(jobs) - matched}")
+    print(f"  Exact matches:  {exact}")
+    print(f"  Prefix matches: {prefix}")
+    print(f"  No match:       {len(jobs) - matched}")
 
     # Show some sample matches
     print(f"\nSample MATCHED (first 15):")
     shown = 0
     for job, m in results:
         if m.has_licence and shown < 15:
-            tag = "EXACT" if m.score == 100.0 else f"FUZZY({m.score})"
+            tag = "EXACT" if m.score == 100.0 else f"PREFIX({m.score:.0f})"
             print(f"  [{tag}] '{job['company_name']}' -> '{m.matched_name}'")
             shown += 1
 
@@ -381,20 +392,21 @@ def main():
             print(f"  '{job['company_name']}'")
             shown += 1
 
-    # 6. Update DB
+    # 5. Update DB
     if args.dry_run:
         print(f"\n[DRY RUN] No DB writes. Re-run without --dry-run to apply.")
         return
 
-    print(f"\nUpdating Supabase ...")
-    updated = 0
-    for job, m in results:
-        update_sponsor_status(client, job["id"], m)
-        updated += 1
-        if updated % 100 == 0:
-            print(f"  Updated {updated}/{len(results)} ...")
+    print(f"\nUpdating Supabase ({BATCH_SIZE} rows/batch) ...")
+    total = len(results)
+    for i in range(0, total, BATCH_SIZE):
+        batch = [(job["id"], m) for job, m in results[i:i + BATCH_SIZE]]
+        _batch_update(client, batch)
+        done = min(i + BATCH_SIZE, total)
+        if done % 200 == 0 or done == total:
+            print(f"  {done}/{total}")
 
-    print(f"Done. Updated {updated} rows.")
+    print(f"Done. Updated {total} rows.")
 
 
 if __name__ == "__main__":
