@@ -169,20 +169,20 @@ def download_csv(dest: pathlib.Path, csv_url: str) -> None:
         with open(dest, "wb") as f:
             for chunk in r.iter_bytes(chunk_size=65536):
                 f.write(chunk)
-    _write_meta(csv_url)
     print(f"  Saved to {dest} ({dest.stat().st_size / 1024 / 1024:.1f} MB)")
 
 
-def ensure_csv(csv_path: pathlib.Path | None) -> tuple[pathlib.Path, bool]:
-    """Return (path, csv_changed).
+def ensure_csv(csv_path: pathlib.Path | None) -> tuple[pathlib.Path, bool, str | None]:
+    """Return (path, csv_changed, resolved_url).
 
     csv_changed is True when the Gov.uk register was re-downloaded (new
     publication) or a user-supplied CSV is given (unknown provenance).
-    Callers use this to decide incremental vs full-table scan.
+    resolved_url is the URL that was resolved/downloaded (None for user CSV).
+    Caller writes meta only after a successful full scan.
     """
     if csv_path:
         print(f"Using user-supplied CSV: {csv_path}")
-        return csv_path, True
+        return csv_path, True, None
 
     path = DEFAULT_CSV_PATH
     current_url = _resolve_csv_url()
@@ -190,12 +190,12 @@ def ensure_csv(csv_path: pathlib.Path | None) -> tuple[pathlib.Path, bool]:
 
     if path.exists() and meta.get("url") == current_url:
         print(f"CSV is up-to-date (downloaded {meta.get('downloaded_at', '?')}): {path}")
-        return path, False
+        return path, False, current_url
 
     if path.exists():
         print(f"New publication detected, re-downloading ...")
     download_csv(path, current_url)
-    return path, True
+    return path, True, current_url
 
 
 # ---------------------------------------------------------------------------
@@ -208,19 +208,6 @@ class MatchResult:
     score: float
     matched_name: str | None
 
-
-def _significant_tokens(name: str) -> set[str]:
-    """Extract tokens >=3 chars (skip short noise like 'uk', 'it', 'ai')."""
-    return {t for t in name.split() if len(t) >= 3}
-
-
-def _token_overlap(a: str, b: str) -> float:
-    """Fraction of tokens in `a` that appear in `b`."""
-    tokens_a = _significant_tokens(a)
-    tokens_b = _significant_tokens(b)
-    if not tokens_a:
-        return 0.0
-    return len(tokens_a & tokens_b) / len(tokens_a)
 
 
 def match_company(
@@ -363,7 +350,7 @@ def main():
     args = parser.parse_args()
 
     # 1. Load sponsor data
-    csv_path, csv_changed = ensure_csv(args.csv)
+    csv_path, csv_changed, resolved_url = ensure_csv(args.csv)
     sponsor_lookup = load_sponsor_set(csv_path)
     sponsor_norm_set = set(sponsor_lookup.keys())
     print(f"Loaded {len(sponsor_lookup):,} Skilled Worker sponsors")
@@ -449,6 +436,11 @@ def main():
         done = min(i + BATCH_SIZE, total)
         if done % 200 == 0 or done == total:
             print(f"  {done}/{total}")
+
+    # Commit meta only after successful DB update — if scan failed on a
+    # previous run the CSV will still look "new" and trigger a full rescan.
+    if csv_changed and resolved_url:
+        _write_meta(resolved_url)
 
     print(f"Done. Updated {total} rows.")
 
