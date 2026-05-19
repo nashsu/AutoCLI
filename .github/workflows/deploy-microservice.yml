@@ -3,18 +3,23 @@ name: deploy-microservice
 on:
   push:
     branches: [feat/daily-microservice, main]
-    paths:
+    paths: &paths
       - deploy/**
       - crates/**
       - scripts/sync_autocli_jobs.py
       - scripts/job_priority_scorer.py
       - scripts/job_priority_config.py
+      - scripts/sponsor_filter.py
+      - supabase/migrations/**
       - rust-toolchain.toml
       - .github/workflows/deploy-microservice.yml
+  pull_request:
+    paths: *paths
   workflow_dispatch:
 
 env:
   IS_MAIN: ${{ github.ref == 'refs/heads/main' }}
+  IS_PUSH: ${{ github.event_name == 'push' }}
 
 jobs:
   build-autocli-binary:
@@ -85,7 +90,7 @@ jobs:
           file: deploy/chrome/Dockerfile
           platforms: linux/amd64
           tags: ${{ steps.meta.outputs.tags }}
-          push: true
+          push: ${{ env.IS_PUSH == 'true' }}
 
   build-daily-image:
     runs-on: ubuntu-latest
@@ -121,4 +126,4 @@ jobs:
           file: deploy/daily/Dockerfile
           platforms: linux/amd64
           tags: ${{ steps.meta.outputs.tags }}
-          push: true
+          push: ${{ env.IS_PUSH == 'true' }}
