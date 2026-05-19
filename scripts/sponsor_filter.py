@@ -244,17 +244,17 @@ def match_company(
     # additional "identity" words that diverge (e.g. "Motive" != "Motive Pictures").
     norm_tokens = norm.split()
     if len(norm_tokens) == 1 and len(norm) >= 5:
-        # Single-word name: match sponsor entries whose first token is identical
+        # Single-word name: match a sponsor whose normalised form starts with
+        # this word and has at most 2 tokens total.  If multiple distinct
+        # sponsors match (e.g. "Ebury Partners" vs "Ebury Court"), the name
+        # is ambiguous — reject rather than guess wrong.
         candidates = []
         for sponsor_norm, sponsor_orig in sponsor_lookup.items():
             sp_tokens = sponsor_norm.split()
-            if sp_tokens and sp_tokens[0] == norm:
-                candidates.append((sponsor_norm, sponsor_orig, sp_tokens))
-        # Prefer shortest match (most likely the actual company)
-        if candidates:
-            candidates.sort(key=lambda x: len(x[0]))
-            best_norm, best_orig, _ = candidates[0]
-            return MatchResult(True, 95.0, best_orig)
+            if sp_tokens and sp_tokens[0] == norm and len(sp_tokens) <= 2:
+                candidates.append(sponsor_orig)
+        if len(candidates) == 1:
+            return MatchResult(True, 95.0, candidates[0])
 
     elif len(norm_tokens) >= 2:
         # Multi-word name: match sponsor entries that start with ALL our tokens
