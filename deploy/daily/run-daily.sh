@@ -67,6 +67,13 @@ run_once() {
     fi
     cat "${sync_out}" >>"${LOG_FILE}"
 
+    # Sponsor filter: match new jobs against UK Licensed Sponsors register.
+    # Non-fatal — sync already succeeded; don't fail the run for this.
+    # SPONSOR_CSV_DIR → persistent /data/ so CSV cache survives restarts.
+    echo "[run-daily] running sponsor filter" >>"${LOG_FILE}"
+    SPONSOR_CSV_DIR=/data uv --project /app/api run --no-project -- python /app/scripts/sponsor_filter.py >>"${LOG_FILE}" 2>&1 9>&- || \
+        echo "[run-daily] sponsor filter failed (non-fatal)" >>"${LOG_FILE}"
+
     local ended_at
     ended_at=$(date +%s)
     local duration=$(( ended_at - started_at ))

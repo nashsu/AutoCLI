@@ -34,7 +34,12 @@ if _project_root not in sys.path:
 GOV_UK_PUBLICATION_PAGE = (
     "https://www.gov.uk/government/publications/register-of-licensed-sponsors-workers"
 )
-DEFAULT_CSV_PATH = pathlib.Path(_project_root) / "data" / "sponsor_register.csv"
+_csv_dir = os.environ.get("SPONSOR_CSV_DIR")
+DEFAULT_CSV_PATH = (
+    pathlib.Path(_csv_dir) / "sponsor_register.csv"
+    if _csv_dir
+    else pathlib.Path(_project_root) / "data" / "sponsor_register.csv"
+)
 _META_PATH = DEFAULT_CSV_PATH.with_suffix(".meta.json")
 BATCH_SIZE = 50
 
