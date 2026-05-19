@@ -238,23 +238,19 @@ def match_company(
     if norm in sponsor_norm_set:
         return MatchResult(True, 100.0, sponsor_lookup[norm])
 
-    # Pass 2: first-token prefix match
-    # Matches "Talan" -> "talan consulting" where the sponsor name STARTS with
-    # the job company name as a complete token.  Reject if the sponsor has
-    # additional "identity" words that diverge (e.g. "Motive" != "Motive Pictures").
+    # Pass 2: prefix match
     norm_tokens = norm.split()
     if len(norm_tokens) == 1 and len(norm) >= 5:
-        # Single-word name: match a sponsor whose normalised form starts with
-        # this word and has at most 2 tokens total.  If multiple distinct
-        # sponsors match (e.g. "Ebury Partners" vs "Ebury Court"), the name
-        # is ambiguous — reject rather than guess wrong.
+        # Single-word name: high false-positive risk (brand collisions).
+        # Return as candidate (has_licence=False, score=80) so downstream
+        # can surface it for review without auto-approving.
         candidates = []
         for sponsor_norm, sponsor_orig in sponsor_lookup.items():
             sp_tokens = sponsor_norm.split()
             if sp_tokens and sp_tokens[0] == norm and len(sp_tokens) <= 2:
                 candidates.append(sponsor_orig)
         if len(candidates) == 1:
-            return MatchResult(True, 95.0, candidates[0])
+            return MatchResult(False, 80.0, candidates[0])
 
     elif len(norm_tokens) >= 2:
         # Multi-word name: match sponsor entries that start with ALL our tokens
@@ -372,6 +368,7 @@ def main():
     matched = 0
     exact = 0
     prefix = 0
+    candidate = 0
     results: list[tuple[dict, MatchResult]] = []
 
     for job in jobs:
@@ -387,6 +384,8 @@ def main():
                 exact += 1
             else:
                 prefix += 1
+        elif m.score > 0:
+            candidate += 1
 
     # 4. Report
     print(f"\n{'='*60}")
@@ -394,13 +393,14 @@ def main():
         print("No jobs to match.")
         return
     pct = matched / len(jobs) * 100
-    print(f"Results: {matched}/{len(jobs)} jobs matched ({pct:.1f}%)")
+    print(f"Results: {matched}/{len(jobs)} jobs confirmed ({pct:.1f}%)")
     print(f"  Exact matches:  {exact}")
     print(f"  Prefix matches: {prefix}")
-    print(f"  No match:       {len(jobs) - matched}")
+    print(f"  Candidates:     {candidate}  (single-word, needs review)")
+    print(f"  No match:       {len(jobs) - matched - candidate}")
 
     # Show some sample matches
-    print(f"\nSample MATCHED (first 15):")
+    print(f"\nSample CONFIRMED (first 15):")
     shown = 0
     for job, m in results:
         if m.has_licence and shown < 15:
@@ -408,10 +408,18 @@ def main():
             print(f"  [{tag}] '{job['company_name']}' -> '{m.matched_name}'")
             shown += 1
 
+    if candidate:
+        print(f"\nSample CANDIDATE (first 10, has_licence=false, score=80):")
+        shown = 0
+        for job, m in results:
+            if not m.has_licence and m.score > 0 and shown < 10:
+                print(f"  '{job['company_name']}' -> '{m.matched_name}'")
+                shown += 1
+
     print(f"\nSample UNMATCHED (first 10):")
     shown = 0
     for job, m in results:
-        if not m.has_licence and shown < 10:
+        if not m.has_licence and m.score == 0 and shown < 10:
             print(f"  '{job['company_name']}'")
             shown += 1
 
