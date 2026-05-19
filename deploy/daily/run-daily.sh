@@ -70,9 +70,12 @@ run_once() {
     # Sponsor filter: match new jobs against UK Licensed Sponsors register.
     # Non-fatal — sync already succeeded; don't fail the run for this.
     # SPONSOR_CSV_DIR → persistent /data/ so CSV cache survives restarts.
+    local sponsor_ok="true"
     echo "[run-daily] running sponsor filter" >>"${LOG_FILE}"
-    SPONSOR_CSV_DIR=/data uv --project /app/api run --no-project -- python /app/scripts/sponsor_filter.py >>"${LOG_FILE}" 2>&1 9>&- || \
+    if ! SPONSOR_CSV_DIR=/data uv --project /app/api run --no-project -- python /app/scripts/sponsor_filter.py >>"${LOG_FILE}" 2>&1 9>&-; then
+        sponsor_ok="false"
         echo "[run-daily] sponsor filter failed (non-fatal)" >>"${LOG_FILE}"
+    fi
 
     local ended_at
     ended_at=$(date +%s)
@@ -85,6 +88,11 @@ run_once() {
     skipped=$(jq -r '.skipped // 0' "${sync_out}" 2>/dev/null || echo 0)
     rm -f "${sync_out}"
 
+    local errors="[]"
+    if [[ "${sponsor_ok}" != "true" ]]; then
+        errors='["sponsor_filter_failed"]'
+    fi
+
     jq -n \
         --argjson last_run_unixts "${started_at}" \
         --argjson last_duration_seconds "${duration}" \
@@ -92,8 +100,10 @@ run_once() {
         --argjson rows_scraped "${scraped}" \
         --argjson rows_upserted "${upserted}" \
         --argjson rows_skipped "${skipped}" \
+        --argjson sponsor_filter_ok "${sponsor_ok}" \
         --arg last_log "$(basename "${LOG_FILE}")" \
-        '{last_run_unixts:$last_run_unixts,last_duration_seconds:$last_duration_seconds,last_exit_code:$last_exit_code,rows_scraped:$rows_scraped,rows_upserted:$rows_upserted,rows_skipped:$rows_skipped,last_log:$last_log,errors:[]}' \
+        --argjson errors "${errors}" \
+        '{last_run_unixts:$last_run_unixts,last_duration_seconds:$last_duration_seconds,last_exit_code:$last_exit_code,rows_scraped:$rows_scraped,rows_upserted:$rows_upserted,rows_skipped:$rows_skipped,sponsor_filter_ok:$sponsor_filter_ok,last_log:$last_log,errors:$errors}' \
         > "${LAST_RUN_JSON}"
     echo "[run-daily] attempt ${attempt} succeeded in ${duration}s" | tee -a "${LOG_FILE}"
     return 0
