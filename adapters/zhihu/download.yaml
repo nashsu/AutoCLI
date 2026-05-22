@@ -1,3 +1,6 @@
+# Adapter logic derived from OpenCLI (https://github.com/jackwener/opencli)
+# Original author: jackwener | License: Apache-2.0
+# Override: fix author extraction (issue #40) + strip zhida links
 site: zhihu
 name: download
 description: 导出知乎文章为 Markdown 格式
