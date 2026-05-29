@@ -64,9 +64,12 @@ fi
 EXT_FLAG=""
 [ -n "$EXT_DIRS" ] && EXT_FLAG="--load-extension=$EXT_DIRS" && echo "[entrypoint] loading extensions: $EXT_DIRS"
 
-# 主进程：Chromium，会成为 PID 1 (因为 tini 作 init)
+# 主进程：Chromium。不用 exec，保留 bash 壳子作为 zombie reaper——
+# exec 会让 chromium 接管 bash 的 PID，websockify 等后台进程的 PPid 就变成
+# chromium，而 chromium 不会 wait() 它们，导致僵尸永远无法回收。
+# 保留 bash 后，bash 是所有后台子进程的父进程，wait 会正确 reap 它们。
 echo "[entrypoint] starting chromium ..."
-exec chromium \
+chromium \
   --display=:99 \
   --no-first-run \
   --no-default-browser-check \
@@ -87,4 +90,7 @@ exec chromium \
   $EXT_FLAG \
   --window-position=0,0 \
   --window-size=1920,1080 \
-  --start-maximized
+  --start-maximized &
+CHROMIUM_PID=$!
+echo "[entrypoint] chromium started (PID=$CHROMIUM_PID)"
+wait $CHROMIUM_PID
