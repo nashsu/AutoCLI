@@ -6,25 +6,23 @@ description: Send a message to Doubao web chat
 domain: www.doubao.com
 strategy: cookie
 browser: true
-
 args:
   text:
     positional: true
     type: string
     required: true
     description: Message to send
-
 columns: [Status, SubmittedBy, InjectedText]
-
 pipeline:
-  - navigate: https://www.doubao.com/chat
-  - wait: 2
+  - wait: 1
   - evaluate: |
       (async () => {
         const text = ${{ args.text | json }};
+
+        // Find input textarea - updated for Doubao frontend changes (2026-05)
         const candidates = [
-          'textarea[data-testid="chat_input_input"]',
-          'textarea[placeholder*="发消息"]',
+          'textarea.semi-input-textarea',
+          'textarea[placeholder*="发"]',
           'textarea',
         ];
         let composer = null;
@@ -33,7 +31,6 @@ pipeline:
           if (node) { composer = node; break; }
         }
         if (!composer) return [{ Status: 'Error', SubmittedBy: 'none', InjectedText: 'Could not find Doubao input' }];
-
         composer.focus();
         const setter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value')?.set;
         if (setter) setter.call(composer, text);
@@ -42,9 +39,24 @@ pipeline:
         composer.dispatchEvent(new Event('change', { bubbles: true }));
         await new Promise(r => setTimeout(r, 500));
 
-        const root = document.querySelector('[data-testid="chat_input"]') || document.body;
-        const buttons = Array.from(root.querySelectorAll('button, [role="button"]'));
-        const lastBtn = buttons[buttons.length - 1];
-        if (lastBtn) { lastBtn.click(); return [{ Status: 'Success', SubmittedBy: 'button', InjectedText: text }]; }
+        // Find send button: walk up from textarea, find buttons with SVG icon
+        let container = composer.parentElement;
+        let depth = 0;
+        while (container && depth < 6) {
+          const btns = Array.from(container.querySelectorAll('button')).filter(b => {
+            const svg = b.querySelector('svg');
+            return svg && !b.disabled && b.offsetParent !== null;
+          });
+          if (btns.length > 0) {
+            const rightmost = btns.reduce((a, b) => a.offsetLeft > b.offsetLeft ? a : b);
+            rightmost.click();
+            return [{ Status: 'Success', SubmittedBy: 'button', InjectedText: text }];
+          }
+          container = container.parentElement;
+          depth++;
+        }
+
+        // Fallback: press Enter
+        composer.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, bubbles: true }));
         return [{ Status: 'Success', SubmittedBy: 'enter', InjectedText: text }];
       })()

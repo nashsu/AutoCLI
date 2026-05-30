@@ -7,7 +7,6 @@ domain: www.doubao.com
 strategy: cookie
 browser: true
 timeoutSeconds: 180
-
 args:
   text:
     positional: true
@@ -18,9 +17,7 @@ args:
     type: int
     default: 60
     description: Max seconds to wait
-
 columns: [Role, Text]
-
 pipeline:
   - navigate: https://www.doubao.com/chat
   - wait: 2
@@ -29,10 +26,10 @@ pipeline:
         const text = ${{ args.text | json }};
         const timeout = ${{ args.timeout }} || 60;
 
-        // Fill composer and submit
+        // Find input - updated for Doubao frontend changes (2026-05)
         const candidates = [
-          'textarea[data-testid="chat_input_input"]',
-          'textarea[placeholder*="发消息"]',
+          'textarea.semi-input-textarea',
+          'textarea[placeholder*="发"]',
           'textarea',
         ];
         let composer = null;
@@ -41,7 +38,6 @@ pipeline:
           if (node) { composer = node; break; }
         }
         if (!composer) return [{ Role: 'System', Text: 'Could not find Doubao input element' }];
-
         composer.focus();
         const setter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value')?.set;
         if (setter) setter.call(composer, text);
@@ -50,16 +46,25 @@ pipeline:
         composer.dispatchEvent(new Event('change', { bubbles: true }));
         await new Promise(r => setTimeout(r, 500));
 
-        // Click send or press Enter
-        const root = document.querySelector('[data-testid="chat_input"]') || document.body;
-        const buttons = Array.from(root.querySelectorAll('button, [role="button"]'));
-        const lastBtn = buttons[buttons.length - 1];
-        if (lastBtn) lastBtn.click();
-        else composer.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, bubbles: true }));
+        // Click send button - updated: walk up from textarea to find SVG button
+        let container = composer.parentElement;
+        let depth = 0;
+        while (container && depth < 6) {
+          const btns = Array.from(container.querySelectorAll('button')).filter(b => {
+            const svg = b.querySelector('svg');
+            return svg && !b.disabled && b.offsetParent !== null;
+          });
+          if (btns.length > 0) {
+            const rightmost = btns.reduce((a, b) => a.offsetLeft > b.offsetLeft ? a : b);
+            rightmost.click();
+            break;
+          }
+          container = container.parentElement;
+          depth++;
+        }
 
-        await new Promise(r => setTimeout(r, 1500));
-
-        // Poll for response
+        // Poll for response using updated selectors (2026-05)
+        await new Promise(r => setTimeout(r, 3000));
         const pollInterval = 2;
         const maxPolls = Math.ceil(timeout / pollInterval);
         let lastCandidate = '';
@@ -67,12 +72,14 @@ pipeline:
 
         for (let i = 0; i < maxPolls; i++) {
           await new Promise(r => setTimeout(r, pollInterval * 1000));
-          const msgs = document.querySelectorAll('[data-testid="receive_message"] [data-testid="message_text_content"]');
-          if (msgs.length === 0) continue;
-          const lastMsg = msgs[msgs.length - 1];
-          const candidate = (lastMsg.innerText || '').trim();
+          const blocks = Array.from(document.querySelectorAll('[data-plugin-identifier*="block_type:10000"]'));
+          const assistantBlocks = blocks.filter(b => !b.className?.toString().includes('justify-end'));
+          if (assistantBlocks.length === 0) continue;
+          const lastBlock = assistantBlocks[assistantBlocks.length - 1];
+          const candidate = (lastBlock.innerText || '').trim();
           if (!candidate) continue;
-          if (candidate === lastCandidate) { stableCount++; } else { lastCandidate = candidate; stableCount = 1; }
+          if (candidate === lastCandidate) { stableCount++; }
+          else { lastCandidate = candidate; stableCount = 1; }
           if (stableCount >= 2) break;
         }
 
