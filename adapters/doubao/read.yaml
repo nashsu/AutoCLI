@@ -10,28 +10,35 @@ browser: true
 columns: [Role, Text]
 
 pipeline:
-  - navigate: https://www.doubao.com/chat
-  - wait: 2
+  - wait: 1
   - evaluate: |
-      (function() {
+      (async () => {
         const clean = (value) => (value || '').replace(/\u00a0/g, ' ').replace(/\n{3,}/g, '\n\n').trim();
-        const messageList = document.querySelector('[data-testid="message-list"]');
-        if (!messageList) return [{ Role: 'System', Text: 'No visible Doubao messages were found.' }];
 
-        const roots = Array.from(messageList.querySelectorAll('[data-testid="union_message"]'));
-        if (roots.length === 0) return [{ Role: 'System', Text: 'No visible Doubao messages were found.' }];
-
-        const turns = [];
-        for (const el of roots) {
-          let role = '';
-          if (el.querySelector('[data-testid="send_message"]')) role = 'User';
-          else if (el.querySelector('[data-testid="receive_message"]')) role = 'Assistant';
-          if (!role) continue;
-          const textEl = el.querySelector('[data-testid="message_text_content"]');
-          const text = textEl ? clean(textEl.innerText) : clean(el.innerText);
-          if (text) turns.push({ Role: role, Text: text });
+        // If on homepage, click first chat item to enter a conversation
+        if (!window.location.href.match(/\/chat\/\d+/)) {
+          const chatItems = document.querySelectorAll('[class*="chat-item"]');
+          if (chatItems.length > 0) {
+            chatItems[0].click();
+            await new Promise(r => setTimeout(r, 3000));
+          }
         }
 
-        if (turns.length === 0) return [{ Role: 'System', Text: 'No visible Doubao messages were found.' }];
-        return turns;
+        // Find all message blocks (block_type:10000 = user/assistant messages)
+        const blocks = Array.from(document.querySelectorAll('[data-plugin-identifier*="block_type:10000"]'));
+
+        if (blocks.length === 0) return [{ Role: 'System', Text: 'No messages found.' }];
+
+        const turns = [];
+        for (const block of blocks) {
+          const text = clean(block.innerText);
+          if (!text || text.length < 2) continue;
+
+          // User messages are right-aligned (justify-end), assistant messages are not
+          const cls = block.className?.toString() || '';
+          const role = cls.includes('justify-end') ? 'User' : 'Assistant';
+          turns.push({ Role: role, Text: text });
+        }
+
+        return turns.length > 0 ? turns : [{ Role: 'System', Text: 'No readable messages.' }];
       })()
