@@ -164,30 +164,33 @@ impl BrowserBridge {
 /// When Chrome is running but has no windows, the extension Service Worker is suspended.
 /// Opening a window activates the Service Worker, which then reconnects to the daemon.
 fn wake_chrome() {
-    let result = if cfg!(target_os = "macos") {
-        std::process::Command::new("open")
-            .args(["-a", "Google Chrome", "about:blank"])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-    } else if cfg!(target_os = "windows") {
+    // Open a blank window in the SYSTEM DEFAULT browser to wake a suspended extension
+    // Service Worker. We deliberately avoid naming Chrome/Edge: `open about:blank` (macOS),
+    // `xdg-open about:blank` (Linux) and `cmd /C start "" about:blank` (Windows, empty title arg
+    // so about:blank is treated as a URL, not a program name) all resolve to the user's default
+    // Chromium browser. This keeps Edge/Brave/Arc working without hardcoding a binary (see #55).
+    let result = if cfg!(target_os = "windows") {
         std::process::Command::new("cmd")
-            .args(["/C", "start", "chrome", "about:blank"])
+            .args(["/C", "start", "", "about:blank"])
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .spawn()
     } else {
-        // Linux: try common Chrome executables
-        std::process::Command::new("xdg-open")
-            .arg("about:blank")
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
+        // macOS and Linux both have a default-browser opener
+        std::process::Command::new(if cfg!(target_os = "macos") {
+            "open"
+        } else {
+            "xdg-open"
+        })
+        .arg("about:blank")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
     };
 
     match result {
-        Ok(_) => debug!("Opened Chrome window to wake extension"),
-        Err(e) => debug!("Failed to open Chrome window: {e}"),
+        Ok(_) => debug!("Opened default browser window to wake extension"),
+        Err(e) => debug!("Failed to open browser window: {e}"),
     }
 }
 
